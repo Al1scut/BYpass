@@ -108,12 +108,14 @@ function proxies(){
   if (custom && custom.includes("{url}"))
     list.push({name:"自前プロキシ", make:u=>custom.replace("{url}", encodeURIComponent(u))});
   list.push(
-    {name:"CodeTabs",    make:u=>"https://api.codetabs.com/v1/proxy/?quest="+encodeURIComponent(u)},
-    {name:"AllOrigins",  make:u=>"https://api.allorigins.win/raw?url="+encodeURIComponent(u)},
-    {name:"cors.lol",    make:u=>"https://api.cors.lol/?url="+encodeURIComponent(u)},
-    {name:"corsproxy.io",make:u=>"https://corsproxy.io/?url="+encodeURIComponent(u)},
-    {name:"cors.workers",make:u=>"https://test.cors.workers.dev/?"+encodeURIComponent(u)},
-    {name:"AllOrigins(get)", json:true, make:u=>"https://api.allorigins.win/get?url="+encodeURIComponent(u)},
+    // CORS開放サイト（Wikipedia等）は直接取得できる
+    {name:"直接取得", make:u=>u, timeout:10000},
+    // Jina ReaderにHTML形式で返させる（JS実行済みDOMが返る）。リーダー表示が通る環境ならこれも通るはず
+    {name:"Jina(HTML)", make:u=>"https://r.jina.ai/"+u, headers:{"x-respond-with":"html"}, timeout:30000},
+    {name:"AllOrigins",  make:u=>"https://api.allorigins.win/raw?url="+encodeURIComponent(u), timeout:12000},
+    {name:"Corsfix",     make:u=>"https://proxy.corsfix.com/?"+u, timeout:12000},
+    {name:"Corsfix(AP)", make:u=>"https://proxy-ap.corsfix.com/?"+u, timeout:12000},
+    {name:"AllOrigins(get)", json:true, make:u=>"https://api.allorigins.win/get?url="+encodeURIComponent(u), timeout:12000},
   );
   return list;
 }
@@ -126,13 +128,15 @@ function looksLikeProxyError(text, status){
 async function fetchViaProxy(target, seq, log){
   const attempts = proxies().map(p => (async () => {
     const ctrl = new AbortController();
-    const timer = setTimeout(()=>ctrl.abort(), 18000);
+    const timer = setTimeout(()=>ctrl.abort(), p.timeout || 15000);
     try{
-      const res = await fetch(p.make(target), {signal:ctrl.signal, redirect:"follow"});
+      const res = await fetch(p.make(target), {signal:ctrl.signal, redirect:"follow", headers:p.headers || {}});
       let text = await res.text();
       if (p.json){
         try{ text = JSON.parse(text).contents || ""; }catch(e){ throw new Error("JSON解析失敗"); }
       }
+      const htmlAt = text.search(/<!doctype html|<html[\s>]/i);
+      if (htmlAt > 0 && htmlAt < 2000) text = text.slice(htmlAt);  // 前置きが付いたら落とす
       if (!text || text.length < 50) throw new Error("空の応答");
       if (looksLikeProxyError(text, res.status)) throw new Error("HTTP "+res.status+" / エラーページ");
       return {name:p.name, text, status:res.status, type:res.headers.get("content-type")||""};
@@ -345,9 +349,9 @@ async function load(target, push=true){
     setStatus("<b>"+escapeHtml(got.name)+"</b> 経由で表示（HTTP "+got.status+" / "+Math.round(got.text.length/1024)+"KB / "+secs()+"）");
   }catch(e){
     if (seq !== loadSeq) return;
-    setStatus('<span class="err">取得できなかった。</span>「リーダー」「翻訳経由」「Wayback」に切り替えて再試行してみて。');
-    if (mode === "auto"){   // 自動時はリーダーへ自動フォールバック
-      $("mode").value = "reader";
+    setStatus('<span class="err">取得できなかった。</span>「翻訳経由」「リーダー」「Wayback」に切り替えて再試行してみて。');
+    if (mode === "auto"){   // 自動時は翻訳経由へ自動フォールバック（見た目が保たれる）
+      $("mode").value = "translate";
       load(target, false);
     }
   }
