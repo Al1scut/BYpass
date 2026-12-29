@@ -106,18 +106,40 @@ function proxies(){
   const list = [];
   const custom = localStorage.getItem("uv_custom_proxy");
   if (custom && custom.includes("{url}"))
-    list.push({name:"自前プロキシ", make:u=>custom.replace("{url}", encodeURIComponent(u))});
+    list.push({name:"自前プロキシ", custom:true, post:true, make:u=>custom.replace("{url}", encodeURIComponent(u)), timeout:20000});
   list.push(
     // CORS開放サイト（Wikipedia等）は直接取得できる
     {name:"直接取得", make:u=>u, timeout:10000},
     // Jina ReaderにHTML形式で返させる（JS実行済みDOMが返る）。リーダー表示が通る環境ならこれも通るはず
     {name:"Jina(HTML)", make:u=>"https://r.jina.ai/"+u, headers:{"x-respond-with":"html"}, timeout:30000},
     {name:"AllOrigins",  make:u=>"https://api.allorigins.win/raw?url="+encodeURIComponent(u), timeout:12000},
-    {name:"Corsfix",     make:u=>"https://proxy.corsfix.com/?"+u, timeout:12000},
-    {name:"Corsfix(AP)", make:u=>"https://proxy-ap.corsfix.com/?"+u, timeout:12000},
+    {name:"Corsfix",     post:true, make:u=>"https://proxy.corsfix.com/?"+u, timeout:12000},
+    {name:"Corsfix(AP)", post:true, make:u=>"https://proxy-ap.corsfix.com/?"+u, timeout:12000},
     {name:"AllOrigins(get)", json:true, make:u=>"https://api.allorigins.win/get?url="+encodeURIComponent(u), timeout:12000},
   );
   return list;
+}
+
+/* ---------- 認証状態の保存（ホストごとにCookie/localStorageを覚える） ---------- */
+function getState(host){
+  try{ return JSON.parse(localStorage.getItem("uv_state_" + host) || "{}"); }catch(e){ return {}; }
+}
+function saveState(host, state){
+  try{ localStorage.setItem("uv_state_" + host, JSON.stringify(state)); }catch(e){}
+}
+function cookieString(state){
+  return Object.entries(state.cookies || {}).map(([k,v])=>k+"="+v).join("; ");
+}
+function mergeSetCookies(host, list){
+  if (!list || !list.length) return;
+  const state = getState(host);
+  state.cookies = state.cookies || {};
+  for (const sc of list){
+    const pair = String(sc).split(";")[0];
+    const eq = pair.indexOf("=");
+    if (eq > 0) state.cookies[pair.slice(0,eq).trim()] = pair.slice(eq+1).trim();
+  }
+  saveState(host, state);
 }
 
 function looksLikeProxyError(text, status){
@@ -125,12 +147,22 @@ function looksLikeProxyError(text, status){
   return /error code: 5\d\d|cloudflare.*(error|ray id)|attention required|just a moment\.\.\.|enable javascript and cookies/i.test(text.slice(0,4000)) && text.length < 30000;
 }
 
-async function fetchViaProxy(target, seq, log){
-  const attempts = proxies().map(p => (async () => {
+async function fetchViaProxy(target, seq, log, opts={}){
+  const pool = opts.post ? proxies().filter(p=>p.post) : proxies();
+  if (!pool.length) throw new Error("POST対応プロキシが無い（自前プロキシ設定で解決）");
+  const attempts = pool.map(p => (async () => {
     const ctrl = new AbortController();
     const timer = setTimeout(()=>ctrl.abort(), p.timeout || 15000);
     try{
-      const res = await fetch(p.make(target), {signal:ctrl.signal, redirect:"follow", headers:p.headers || {}});
+      const headers = Object.assign({}, p.headers || {});
+      // 保存したCookieは自前プロキシにだけ渡す（公開プロキシ／Jinaには渡さない）
+      if (p.custom && opts.state && cookieString(opts.state)) headers["x-uv-cookie"] = cookieString(opts.state);
+      const init = {signal:ctrl.signal, redirect:"follow", headers};
+      if (opts.post){
+        init.method = "POST";
+        init.body = new URLSearchParams(opts.post);
+      }
+      const res = await fetch(p.make(target), init);
       let text = await res.text();
       if (p.json){
         try{ text = JSON.parse(text).contents || ""; }catch(e){ throw new Error("JSON解析失敗"); }
@@ -139,7 +171,9 @@ async function fetchViaProxy(target, seq, log){
       if (htmlAt > 0 && htmlAt < 2000) text = text.slice(htmlAt);  // 前置きが付いたら落とす
       if (!text || text.length < 50) throw new Error("空の応答");
       if (looksLikeProxyError(text, res.status)) throw new Error("HTTP "+res.status+" / エラーページ");
-      return {name:p.name, text, status:res.status, type:res.headers.get("content-type")||""};
+      let setCookies = [];
+      try{ setCookies = JSON.parse(res.headers.get("x-uv-set-cookie") || "[]"); }catch(e){}
+      return {name:p.name, text, status:res.status, type:res.headers.get("content-type")||"", setCookies};
     }catch(e){
       log(p.name+" ×（"+(e.name==="AbortError"?"タイムアウト":e.message)+"）");
       throw e;
@@ -183,17 +217,49 @@ const HELPER = `
   }, true);
   document.addEventListener("submit", function(e){
     var f = e.target;
-    if ((f.method || "get").toLowerCase() !== "get") return;  // POSTは送れない
     e.preventDefault();
     try{
-      var u = new URL(f.getAttribute("action") || location.href, document.baseURI);
-      new FormData(f).forEach(function(v,k){ u.searchParams.set(k, v); });
-      go(u.href);
+      var u = new URL(f.getAttribute("action") || document.baseURI, document.baseURI);
+      if ((f.method || "get").toLowerCase() === "get"){
+        new FormData(f).forEach(function(v,k){ u.searchParams.set(k, v); });
+        go(u.href);
+      }else{
+        var fields = {};
+        new FormData(f).forEach(function(v,k){ if (typeof v === "string") fields[k] = v; });
+        parent.postMessage({uv:"post", url:u.href, fields:fields}, "*");
+      }
     }catch(err){}
   }, true);
   window.open = function(u){ if (u) go(new URL(u, document.baseURI).href); return null; };
 })();
 <\/script>`;
+
+/* 認証フラグ（Cookie/localStorage）を親ページ側に保存して次回注入する橋渡し。
+   srcdocは不透明オリジンで素のCookie/localStorageが使えないため、これが無いと
+   「認証→別ページ→また認証」の無限ループになる。 */
+function stateBridge(host, state){
+  const seed = JSON.stringify({cookies:state.cookies||{}, local:state.local||{}}).replace(/</g,"\\u003c");
+  return "<script>(function(){" +
+    "var seed=" + seed + ",host=" + JSON.stringify(host) + ";" +
+    "var timer=null;" +
+    "function report(){clearTimeout(timer);timer=setTimeout(function(){" +
+      "parent.postMessage({uv:'state',host:host,cookies:seed.cookies,local:seed.local},'*');},150);}" +
+    "function StorageShim(store){this._s=store;}" +
+    "StorageShim.prototype.getItem=function(k){return k in this._s?this._s[k]:null;};" +
+    "StorageShim.prototype.setItem=function(k,v){this._s[k]=String(v);report();};" +
+    "StorageShim.prototype.removeItem=function(k){delete this._s[k];report();};" +
+    "StorageShim.prototype.clear=function(){for(var k in this._s)delete this._s[k];report();};" +
+    "StorageShim.prototype.key=function(i){return Object.keys(this._s)[i]||null;};" +
+    "Object.defineProperty(StorageShim.prototype,'length',{get:function(){return Object.keys(this._s).length;}});" +
+    "try{Object.defineProperty(window,'localStorage',{value:new StorageShim(seed.local),configurable:true});}catch(e){}" +
+    "try{Object.defineProperty(window,'sessionStorage',{value:new StorageShim({}),configurable:true});}catch(e){}" +
+    "try{Object.defineProperty(document,'cookie',{" +
+      "get:function(){return Object.keys(seed.cookies).map(function(k){return k+'='+seed.cookies[k];}).join('; ');}," +
+      "set:function(v){var pair=String(v).split(';')[0],eq=pair.indexOf('=');" +
+        "if(eq>0){seed.cookies[pair.slice(0,eq).trim()]=pair.slice(eq+1).trim();report();}}," +
+      "configurable:true});}catch(e){}" +
+  "})();<\/script>";
+}
 
 function rewriteHtml(html, base, opts){
   const doc = new DOMParser().parseFromString(html, "text/html");
@@ -246,6 +312,12 @@ function rewriteHtml(html, base, opts){
   doc.querySelectorAll("style").forEach(s=>{ s.textContent = rewriteCss(s.textContent, base); });
   doc.querySelectorAll("[style]").forEach(el=>{ el.setAttribute("style", rewriteCss(el.getAttribute("style"), base)); });
 
+  // 認証状態の橋渡しはサイト側スクリプトより先に走らせる
+  try{
+    const bridge = doc.createElement("div");
+    bridge.innerHTML = stateBridge(new URL(base).hostname, opts.state || {});
+    if (bridge.firstElementChild) doc.head.prepend(bridge.firstElementChild);
+  }catch(e){}
   if (doc.body){
     const helper = doc.createElement("div");
     helper.innerHTML = HELPER;
@@ -298,7 +370,7 @@ function translateUrl(u){
          (x.search ? "&" : "?") + "_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja";
 }
 
-async function load(target, push=true){
+async function load(target, push=true, postFields=null){
   target = normalize(target);
   if (!target) return;
   const seq = ++loadSeq;
@@ -332,9 +404,12 @@ async function load(target, push=true){
     }
     // auto / source : プロキシ経由
     const fails = [];
-    setStatus("プロキシ経由で取得中…");
-    const got = await fetchViaProxy(target, seq, m=>{ fails.push(m); if (seq===loadSeq) setStatus("取得中… "+escapeHtml(fails.join(" / "))); });
+    setStatus(postFields ? "送信中…" : "プロキシ経由で取得中…");
+    const host = new URL(target).hostname;
+    const got = await fetchViaProxy(target, seq, m=>{ fails.push(m); if (seq===loadSeq) setStatus("取得中… "+escapeHtml(fails.join(" / "))); },
+      {post:postFields, state:getState(host)});
     if (seq !== loadSeq) return;
+    mergeSetCookies(host, got.setCookies);   // サーバが発行した認証Cookieを覚える
     if (mode === "source"){
       showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><pre style="white-space:pre-wrap;word-break:break-all;font-size:12px">'+escapeHtml(got.text)+"</pre>", "");
     }else if (/image\//.test(got.type)){
@@ -342,7 +417,7 @@ async function load(target, push=true){
     }else if (!/<(html|body|div|p|a|h\d)[\s>]/i.test(got.text.slice(0,5000))){
       showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><pre style="white-space:pre-wrap;word-break:break-all">'+escapeHtml(got.text)+"</pre>", "");
     }else{
-      const html = rewriteHtml(got.text, target, {scripts:$("scripts").checked, clean:$("clean").checked});
+      const html = rewriteHtml(got.text, target, {scripts:$("scripts").checked, clean:$("clean").checked, state:getState(host)});
       // allow-same-origin は付けない：取得先スクリプトにこのページのオリジンを触らせないため
       showSrcdoc(html, "allow-scripts allow-forms allow-popups allow-modals");
     }
@@ -383,7 +458,15 @@ $("copyLink").onclick = async ()=>{
 };
 document.querySelectorAll("[data-sample]").forEach(b=>b.onclick=()=>load(b.dataset.sample));
 window.addEventListener("message", e=>{
-  if (e.data && e.data.uv === "navigate" && typeof e.data.url === "string") load(e.data.url);
+  if (e.source !== view.contentWindow || !e.data) return;
+  if (e.data.uv === "navigate" && typeof e.data.url === "string") load(e.data.url);
+  else if (e.data.uv === "post" && typeof e.data.url === "string") load(e.data.url, true, e.data.fields || {});
+  else if (e.data.uv === "state" && typeof e.data.host === "string"){
+    const state = getState(e.data.host);
+    state.cookies = Object.assign({}, state.cookies, e.data.cookies || {});
+    state.local = Object.assign({}, state.local, e.data.local || {});
+    saveState(e.data.host, state);
+  }
 });
 $("customProxy").value = localStorage.getItem("uv_custom_proxy") || "";
 $("saveProxy").onclick = ()=>{
