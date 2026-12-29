@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>URLビューア</title>
+<style>
+  :root{color-scheme:dark;--bg:#111;--panel:#1b1b1b;--line:#333;--text:#eee;--muted:#999;--accent:#4da3ff}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif}
+  body{display:flex;flex-direction:column}
+  header{background:var(--panel);border-bottom:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:6px}
+  .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  button,select,input[type=text]{background:#262626;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font-size:14px}
+  button{cursor:pointer;white-space:nowrap}
+  button:hover{border-color:var(--accent)}
+  button:disabled{opacity:.35;cursor:default}
+  #url{flex:1 1 260px;min-width:0;padding:8px 12px}
+  #go{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700;padding:8px 18px}
+  label{font-size:13px;color:var(--muted);display:flex;gap:4px;align-items:center;white-space:nowrap}
+  #status{font-size:12px;color:var(--muted);min-height:1.2em;word-break:break-all}
+  #status b{color:var(--text)}
+  #status .err{color:#ff7b72}
+  main{flex:1;position:relative;min-height:0}
+  iframe#view{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
+  #empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;color:var(--muted);background:var(--bg)}
+  #empty h1{color:var(--text);font-size:22px;margin:0}
+  #empty p{margin:0;max-width:640px;line-height:1.7;font-size:14px}
+  .samples{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+  details{font-size:13px;color:var(--muted)}
+  details .row{margin-top:6px}
+  #customProxy{flex:1 1 320px;min-width:0}
+  .warn{color:#e3b341}
+  @media (max-width:640px){ .hideS{display:none} #go{padding:8px 12px} }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <button id="back" title="戻る" disabled>←</button>
+    <button id="fwd" title="進む" disabled>→</button>
+    <button id="reload" title="再読み込み">↻</button>
+    <input id="url" type="text" placeholder="URLを貼る（例: example.com）" list="recent" autocomplete="off" spellcheck="false">
+    <datalist id="recent"></datalist>
+    <button id="go">開く</button>
+  </div>
+  <div class="row">
+    <select id="mode" title="開き方">
+      <option value="auto">自動（プロキシ経由）</option>
+      <option value="reader">リーダー（本文だけ）</option>
+      <option value="translate">翻訳経由</option>
+      <option value="wayback">Wayback（保存版）</option>
+      <option value="direct">直接iframe</option>
+      <option value="source">ソース表示</option>
+    </select>
+    <label><input type="checkbox" id="scripts"> スクリプト有効</label>
+    <label><input type="checkbox" id="clean" checked> Cookie等の邪魔要素を消す</label>
+    <button id="openOrig" class="hideS">原本を開く</button>
+    <button id="copyLink">共有リンク</button>
+    <span id="status"></span>
+  </div>
+  <details>
+    <summary>設定：自分のプロキシを使う（任意・安定する）</summary>
+    <div class="row">
+      <input id="customProxy" type="text" placeholder="https://your-worker.example/?url={url}">
+      <button id="saveProxy">保存</button>
+      <span>{url} の所にエンコード済みURLが入る。Cloudflare Worker用のコードはREADME同梱。</span>
+    </div>
+    <div class="row"><span class="warn">注意：</span><span>公開プロキシ経由では、開いたURLがそのプロキシ運営者に見える。ログイン情報・個人情報はこの画面で入力しないこと。ログイン必須／有料／DRM／bot判定の強いサイトは開けないことがある。</span></div>
+  </details>
+</header>
+<main>
+  <div id="empty">
+    <h1>URLビューア</h1>
+    <p>iframe埋め込み禁止（X-Frame-Options / CSP）やCORSで普通は埋め込めないサイトを、公開プロキシ経由で取得して表示する。GitHub Pages（静的ホスティング）だけで動く。リンクを踏むとこのビューアの中で遷移する。</p>
+    <div class="samples">
+      <button data-sample="https://example.com">example.com</button>
+      <button data-sample="https://ja.wikipedia.org/wiki/日本">Wikipedia</button>
+      <button data-sample="https://www.bbc.com/news">BBC News</button>
+      <button data-sample="https://github.com">GitHub</button>
+    </div>
+    <p>開けない時は「リーダー」「翻訳経由」「Wayback」に切り替えてみて。方式ごとに通るサイトが違う。</p>
+  </div>
+  <iframe id="view" hidden title="表示領域"></iframe>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const view = $("view"), urlInput = $("url"), statusEl = $("status");
+let current = "";           // 表示中のURL
+let hist = [], histIdx = -1;
+let loadSeq = 0;            // 古い読み込み結果を捨てるための番号
+
+/* ---------- URL正規化 ---------- */
+function normalize(raw){
+  let s = (raw || "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(s)) return "https://" + s;   // ドメインっぽい
+  return "https://duckduckgo.com/html/?q=" + encodeURIComponent(s);      // それ以外は検索
+}
+
+/* ---------- プロキシ一覧（上から全部同時に試して、最初に成功したものを使う） ---------- */
+function proxies(){
+  const list = [];
+  const custom = localStorage.getItem("uv_custom_proxy");
+  if (custom && custom.includes("{url}"))
+    list.push({name:"自前プロキシ", make:u=>custom.replace("{url}", encodeURIComponent(u))});
+  list.push(
+    {name:"CodeTabs",    make:u=>"https://api.codetabs.com/v1/proxy/?quest="+encodeURIComponent(u)},
+    {name:"AllOrigins",  make:u=>"https://api.allorigins.win/raw?url="+encodeURIComponent(u)},
+    {name:"cors.lol",    make:u=>"https://api.cors.lol/?url="+encodeURIComponent(u)},
+    {name:"corsproxy.io",make:u=>"https://corsproxy.io/?url="+encodeURIComponent(u)},
+    {name:"cors.workers",make:u=>"https://test.cors.workers.dev/?"+encodeURIComponent(u)},
+    {name:"AllOrigins(get)", json:true, make:u=>"https://api.allorigins.win/get?url="+encodeURIComponent(u)},
+  );
+  return list;
+}
+
+function looksLikeProxyError(text, status){
+  if (status >= 400 && text.length < 2000) return true;
+  return /error code: 5\d\d|cloudflare.*(error|ray id)|attention required|just a moment\.\.\.|enable javascript and cookies/i.test(text.slice(0,4000)) && text.length < 30000;
+}
+
+async function fetchViaProxy(target, seq, log){
+  const attempts = proxies().map(p => (async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(), 18000);
+    try{
+      const res = await fetch(p.make(target), {signal:ctrl.signal, redirect:"follow"});
+      let text = await res.text();
+      if (p.json){
+        try{ text = JSON.parse(text).contents || ""; }catch(e){ throw new Error("JSON解析失敗"); }
+      }
+      if (!text || text.length < 50) throw new Error("空の応答");
+      if (looksLikeProxyError(text, res.status)) throw new Error("HTTP "+res.status+" / エラーページ");
+      return {name:p.name, text, status:res.status, type:res.headers.get("content-type")||""};
+    }catch(e){
+      log(p.name+" ×（"+(e.name==="AbortError"?"タイムアウト":e.message)+"）");
+      throw e;
+    }finally{ clearTimeout(timer); }
+  })());
+  return Promise.any(attempts);   // 最初に成功したプロキシを採用
+}
+
+/* ---------- HTML書き換え ---------- */
+function absolutize(value, base){
+  if (!value) return value;
+  const v = value.trim();
+  if (!v || v.startsWith("#") || /^(data|blob|mailto|tel|javascript):/i.test(v)) return value;
+  try{
+    let abs = new URL(v, base).href;
+    if (abs.startsWith("http://")) abs = "https://" + abs.slice(7);  // mixed content回避
+    return abs;
+  }catch(e){ return value; }
+}
+function rewriteCss(css, base){
+  return css
+    .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m,q,u)=>"url(\""+absolutize(u,base)+"\")")
+    .replace(/@import\s+(['"])([^'"]+)\1/gi, (m,q,u)=>"@import \""+absolutize(u,base)+"\"");
+}
+const HELPER = `
+<script>
+(function(){
+  function go(u){ parent.postMessage({uv:"navigate", url:u}, "*"); }
+  document.addEventListener("click", function(e){
+    var a = e.target.closest && e.target.closest("a[href]");
+    if (!a) return;
+    var href = a.getAttribute("href");
+    if (!href || /^(mailto|tel|javascript):/i.test(href)) return;
+    if (href.charAt(0) === "#"){
+      var el = document.getElementById(href.slice(1));
+      if (el){ e.preventDefault(); el.scrollIntoView(); }
+      return;
+    }
+    e.preventDefault();
+    try{ go(new URL(href, document.baseURI).href); }catch(err){}
+  }, true);
+  document.addEventListener("submit", function(e){
+    var f = e.target;
+    if ((f.method || "get").toLowerCase() !== "get") return;  // POSTは送れない
+    e.preventDefault();
+    try{
+      var u = new URL(f.getAttribute("action") || location.href, document.baseURI);
+      new FormData(f).forEach(function(v,k){ u.searchParams.set(k, v); });
+      go(u.href);
+    }catch(err){}
+  }, true);
+  window.open = function(u){ if (u) go(new URL(u, document.baseURI).href); return null; };
+})();
+<\/script>`;
+
+function rewriteHtml(html, base, opts){
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  // 埋め込み制限・CSP系を外す（取得済みHTMLなので効かせない）
+  doc.querySelectorAll('meta[http-equiv]').forEach(m=>{
+    const v = (m.getAttribute("http-equiv")||"").toLowerCase();
+    if (["content-security-policy","x-frame-options","refresh"].includes(v)) m.remove();
+  });
+  doc.querySelectorAll("base").forEach(b=>b.remove());
+  const baseEl = doc.createElement("base"); baseEl.href = base;
+  const ref = doc.createElement("meta"); ref.name = "referrer"; ref.content = "no-referrer";
+  const cs = doc.createElement("meta"); cs.setAttribute("charset","utf-8");
+  doc.head.prepend(cs, ref, baseEl);
+
+  if (!opts.scripts){
+    doc.querySelectorAll("script").forEach(s=>s.remove());
+    doc.querySelectorAll("noscript").forEach(n=>{ const d=doc.createElement("div"); d.innerHTML=n.textContent; n.replaceWith(d); });
+  }
+  if (opts.clean){
+    const sel = '[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[class*="gdpr" i],#onetrust-banner-sdk,.cc-window,[id*="cookiebot" i],[class*="newsletter-popup" i],[class*="popup-overlay" i]';
+    doc.querySelectorAll(sel).forEach(el=>{ if (!/^(HTML|BODY|MAIN|ARTICLE)$/.test(el.tagName)) el.remove(); });
+    [doc.documentElement, doc.body].forEach(el=>{
+      if (!el) return;
+      el.style.overflow = "auto"; el.style.overflowY = "auto";
+      if (el.style.position === "fixed") el.style.position = "static";
+    });
+  }
+  // 属性を絶対URL化
+  doc.querySelectorAll("[src],[href],[poster],[action],[data-src],[data-original],[data-lazy-src]").forEach(el=>{
+    for (const attr of ["src","href","poster","action","data-src","data-original","data-lazy-src"]){
+      const v = el.getAttribute(attr);
+      if (v) el.setAttribute(attr, absolutize(v, base));
+    }
+    el.removeAttribute("integrity"); el.removeAttribute("nonce");
+    if (el.tagName === "IMG"){
+      const lazy = el.getAttribute("data-src") || el.getAttribute("data-original") || el.getAttribute("data-lazy-src");
+      if (lazy && !el.getAttribute("src")) el.setAttribute("src", lazy);
+      el.setAttribute("loading","eager"); el.setAttribute("referrerpolicy","no-referrer");
+    }
+    if (el.tagName === "A") el.removeAttribute("target");
+  });
+  doc.querySelectorAll("[srcset]").forEach(el=>{
+    const v = el.getAttribute("srcset");
+    if (v && !v.includes("data:"))
+      el.setAttribute("srcset", v.split(",").map(part=>{
+        const [u, ...rest] = part.trim().split(/\s+/);
+        return [absolutize(u, base), ...rest].join(" ");
+      }).join(", "));
+  });
+  doc.querySelectorAll("style").forEach(s=>{ s.textContent = rewriteCss(s.textContent, base); });
+  doc.querySelectorAll("[style]").forEach(el=>{ el.setAttribute("style", rewriteCss(el.getAttribute("style"), base)); });
+
+  if (doc.body){
+    const helper = doc.createElement("div");
+    helper.innerHTML = HELPER;
+    doc.body.appendChild(helper.firstElementChild);
+  }
+  return "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+}
+
+/* ---------- リーダー（Markdown簡易描画） ---------- */
+function escapeHtml(s){ return s.replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function mdToHtml(md, base){
+  const lines = md.split("\n"); let html = "", inList = false, inCode = false;
+  const inline = s => escapeHtml(s)
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m,a,u)=>'<img alt="'+a+'" src="'+absolutize(u,base)+'" referrerpolicy="no-referrer">')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m,a,u)=>'<a href="'+absolutize(u,base)+'">'+a+"</a>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+  for (const line of lines){
+    if (line.startsWith("```")){ html += inCode ? "</pre>" : "<pre>"; inCode = !inCode; continue; }
+    if (inCode){ html += escapeHtml(line) + "\n"; continue; }
+    const h = line.match(/^(#{1,6})\s+(.*)/);
+    if (h){ if(inList){html+="</ul>";inList=false;} html += "<h"+h[1].length+">"+inline(h[2])+"</h"+h[1].length+">"; continue; }
+    if (/^\s*[-*]\s+/.test(line)){ if(!inList){html+="<ul>";inList=true;} html += "<li>"+inline(line.replace(/^\s*[-*]\s+/,""))+"</li>"; continue; }
+    if (inList){ html += "</ul>"; inList = false; }
+    if (line.trim()) html += "<p>"+inline(line)+"</p>";
+  }
+  if (inList) html += "</ul>"; if (inCode) html += "</pre>";
+  return '<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><base href="'+escapeHtml(base)+'">'+
+    "<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.8;color:#222;background:#fff}img{max-width:100%}pre{overflow:auto;background:#f4f4f4;padding:12px}a{color:#06c}</style></head><body>"+
+    html + HELPER + "</body></html>";
+}
+
+/* ---------- 表示 ---------- */
+function setStatus(html){ statusEl.innerHTML = html; }
+function showSrcdoc(html, sandbox){
+  $("empty").hidden = true; view.hidden = false;
+  view.removeAttribute("src");
+  view.setAttribute("sandbox", sandbox);
+  view.srcdoc = html;
+}
+function showIframe(url){
+  $("empty").hidden = true; view.hidden = false;
+  view.removeAttribute("srcdoc");
+  view.setAttribute("sandbox","allow-scripts allow-same-origin allow-forms allow-popups allow-modals");
+  view.src = url;
+}
+function translateUrl(u){
+  const x = new URL(u);
+  return "https://" + x.hostname.replace(/\./g,"-") + ".translate.goog" + x.pathname + x.search +
+         (x.search ? "&" : "?") + "_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja";
+}
+
+async function load(target, push=true){
+  target = normalize(target);
+  if (!target) return;
+  const seq = ++loadSeq;
+  current = target;
+  urlInput.value = target;
+  if (push){
+    hist = hist.slice(0, histIdx + 1); hist.push(target); histIdx = hist.length - 1;
+  }
+  $("back").disabled = histIdx <= 0;
+  $("fwd").disabled = histIdx >= hist.length - 1;
+  const share = new URL(location.href); share.searchParams.set("u", target); share.searchParams.set("mode", $("mode").value);
+  history.replaceState(null, "", share);
+  saveRecent(target);
+
+  const mode = $("mode").value;
+  const t0 = performance.now();
+  const secs = ()=>((performance.now()-t0)/1000).toFixed(1)+"秒";
+  try{
+    if (mode === "direct"){ setStatus("<b>直接iframe</b> で表示中（埋め込み禁止サイトは真っ白になる）"); showIframe(target); return; }
+    if (mode === "translate"){ setStatus("<b>翻訳経由</b> で表示中"); showIframe(translateUrl(target)); return; }
+    if (mode === "wayback"){ setStatus("<b>Wayback</b> の保存版を表示中"); showIframe("https://web.archive.org/web/2/" + target); return; }
+    if (mode === "reader"){
+      setStatus("リーダーで取得中…");
+      const res = await fetch("https://r.jina.ai/" + target, {headers:{Accept:"text/markdown"}});
+      const text = await res.text();
+      if (seq !== loadSeq) return;
+      if (!res.ok || text.length < 50) throw new Error("リーダー取得失敗 HTTP "+res.status);
+      showSrcdoc(mdToHtml(text, target), "allow-scripts allow-popups");
+      setStatus("<b>リーダー</b> 表示（"+secs()+"）");
+      return;
+    }
+    // auto / source : プロキシ経由
+    const fails = [];
+    setStatus("プロキシ経由で取得中…");
+    const got = await fetchViaProxy(target, seq, m=>{ fails.push(m); if (seq===loadSeq) setStatus("取得中… "+escapeHtml(fails.join(" / "))); });
+    if (seq !== loadSeq) return;
+    if (mode === "source"){
+      showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><pre style="white-space:pre-wrap;word-break:break-all;font-size:12px">'+escapeHtml(got.text)+"</pre>", "");
+    }else if (/image\//.test(got.type)){
+      showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><body style="margin:0;background:#222;display:grid;place-items:center;min-height:100vh"><img style="max-width:100%" src="'+escapeHtml(target)+'"></body>', "");
+    }else if (!/<(html|body|div|p|a|h\d)[\s>]/i.test(got.text.slice(0,5000))){
+      showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><pre style="white-space:pre-wrap;word-break:break-all">'+escapeHtml(got.text)+"</pre>", "");
+    }else{
+      const html = rewriteHtml(got.text, target, {scripts:$("scripts").checked, clean:$("clean").checked});
+      // allow-same-origin は付けない：取得先スクリプトにこのページのオリジンを触らせないため
+      showSrcdoc(html, "allow-scripts allow-forms allow-popups allow-modals");
+    }
+    setStatus("<b>"+escapeHtml(got.name)+"</b> 経由で表示（HTTP "+got.status+" / "+Math.round(got.text.length/1024)+"KB / "+secs()+"）");
+  }catch(e){
+    if (seq !== loadSeq) return;
+    setStatus('<span class="err">取得できなかった。</span>「リーダー」「翻訳経由」「Wayback」に切り替えて再試行してみて。');
+    if (mode === "auto"){   // 自動時はリーダーへ自動フォールバック
+      $("mode").value = "reader";
+      load(target, false);
+    }
+  }
+}
+
+/* ---------- 履歴・最近開いたURL ---------- */
+function saveRecent(u){
+  let list = [];
+  try{ list = JSON.parse(localStorage.getItem("uv_recent") || "[]"); }catch(e){}
+  list = [u, ...list.filter(x=>x!==u)].slice(0,20);
+  localStorage.setItem("uv_recent", JSON.stringify(list));
+  $("recent").innerHTML = list.map(x=>'<option value="'+escapeHtml(x)+'">').join("");
+}
+
+/* ---------- イベント ---------- */
+$("go").onclick = ()=>load(urlInput.value);
+urlInput.addEventListener("keydown", e=>{ if (e.key === "Enter") load(urlInput.value); });
+$("reload").onclick = ()=>{ if (current) load(current, false); };
+$("back").onclick = ()=>{ if (histIdx > 0){ histIdx--; load(hist[histIdx], false); } };
+$("fwd").onclick = ()=>{ if (histIdx < hist.length-1){ histIdx++; load(hist[histIdx], false); } };
+$("mode").onchange = ()=>{ if (current) load(current, false); };
+$("scripts").onchange = $("clean").onchange = ()=>{ if (current && $("mode").value==="auto") load(current, false); };
+$("openOrig").onclick = ()=>{ if (current) window.open(current, "_blank", "noopener"); };
+$("copyLink").onclick = async ()=>{
+  if (!current) return;
+  const share = new URL(location.href); share.searchParams.set("u", current); share.searchParams.set("mode", $("mode").value);
+  try{ await navigator.clipboard.writeText(share.href); setStatus("共有リンクをコピーした"); }
+  catch(e){ prompt("このリンクをコピーして", share.href); }
+};
+document.querySelectorAll("[data-sample]").forEach(b=>b.onclick=()=>load(b.dataset.sample));
+window.addEventListener("message", e=>{
+  if (e.data && e.data.uv === "navigate" && typeof e.data.url === "string") load(e.data.url);
+});
+$("customProxy").value = localStorage.getItem("uv_custom_proxy") || "";
+$("saveProxy").onclick = ()=>{
+  const v = $("customProxy").value.trim();
+  if (v && !v.includes("{url}")){ setStatus('<span class="err">{url} を含めて</span>'); return; }
+  if (v) localStorage.setItem("uv_custom_proxy", v); else localStorage.removeItem("uv_custom_proxy");
+  setStatus(v ? "自前プロキシを保存した（次回から最優先）" : "自前プロキシを消した");
+};
+
+/* ---------- 起動 ---------- */
+saveRecent(""); // datalist初期化（空は下で除去）
+try{
+  const list = JSON.parse(localStorage.getItem("uv_recent") || "[]").filter(Boolean);
+  localStorage.setItem("uv_recent", JSON.stringify(list));
+  $("recent").innerHTML = list.map(x=>'<option value="'+escapeHtml(x)+'">').join("");
+}catch(e){}
+const params = new URLSearchParams(location.search);
+if (params.get("mode")) $("mode").value = params.get("mode");
+if (params.get("u")) load(params.get("u"));
+</script>
+</body>
+</html>
