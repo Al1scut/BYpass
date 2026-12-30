@@ -31,6 +31,17 @@
   details .row{margin-top:6px}
   #customProxy{flex:1 1 320px;min-width:0}
   .warn{color:#e3b341}
+  #mediaPanel{background:var(--panel);border-bottom:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:6px;max-height:46vh}
+  #mediaPanel[hidden]{display:none}
+  #mediaList{overflow:auto;display:flex;flex-direction:column;gap:4px}
+  .mitem{display:flex;gap:8px;align-items:center;background:#222;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px}
+  .mitem img{width:72px;height:42px;object-fit:cover;border-radius:4px;background:#000;flex:none}
+  .mitem .minfo{flex:1;min-width:0}
+  .mitem .mname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mitem .mmeta{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .badge{background:#333;border-radius:4px;padding:1px 6px;font-size:11px;flex:none}
+  #mediaUrl{flex:1 1 240px;min-width:0}
+  progress{width:180px}
   @media (max-width:640px){ .hideS{display:none} #go{padding:8px 12px} }
 </style>
 </head>
@@ -57,6 +68,7 @@
     <label><input type="checkbox" id="clean" checked> Cookie等の邪魔要素を消す</label>
     <button id="openOrig" class="hideS">原本を開く</button>
     <button id="copyLink">共有リンク</button>
+    <button id="findMedia">動画を探す</button>
     <span id="status"></span>
   </div>
   <details>
@@ -69,6 +81,22 @@
     <div class="row"><span class="warn">注意：</span><span>公開プロキシ経由では、開いたURLがそのプロキシ運営者に見える。ログイン情報・個人情報はこの画面で入力しないこと。ログイン必須／有料／DRM／bot判定の強いサイトは開けないことがある。</span></div>
   </details>
 </header>
+<section id="mediaPanel" hidden>
+  <div class="row">
+    <b>動画・音声</b>
+    <label><input type="checkbox" id="rights"> 保存する権利がある／保存が許可された動画だけを保存する</label>
+    <span id="mediaStatus"></span>
+    <progress id="mediaProg" hidden></progress>
+    <button id="mediaCancel" hidden>中止</button>
+    <button id="mediaClose">閉じる</button>
+  </div>
+  <div class="row">
+    <input id="mediaUrl" type="text" placeholder="動画ファイル／m3u8／mpd のURLを直接追加">
+    <button id="mediaAdd">追加</button>
+    <span style="font-size:12px;color:var(--muted)">DRM・暗号化・有料・ログイン必須の回避はしない。YouTube等の埋め込みは公式の保存機能へ。</span>
+  </div>
+  <div id="mediaList"></div>
+</section>
 <main>
   <div id="empty">
     <h1>URLビューア</h1>
@@ -91,6 +119,7 @@ const view = $("view"), urlInput = $("url"), statusEl = $("status");
 let current = "";           // 表示中のURL
 let hist = [], histIdx = -1;
 let loadSeq = 0;            // 古い読み込み結果を捨てるための番号
+let lastHtml = "", lastPageUrl = "", lastTitle = "";
 
 /* ---------- URL正規化 ---------- */
 function normalize(raw){
@@ -231,6 +260,21 @@ const HELPER = `
     }catch(err){}
   }, true);
   window.open = function(u){ if (u) go(new URL(u, document.baseURI).href); return null; };
+  var seenMedia = {};
+  function scanMedia(){
+    var found = [];
+    document.querySelectorAll("video, audio").forEach(function(v){
+      var u = v.currentSrc || v.src;
+      if (u && !seenMedia[u]){ seenMedia[u] = 1; found.push({url:u, poster:v.poster || ""}); }
+      v.querySelectorAll("source[src]").forEach(function(s){
+        var su = s.src;
+        if (su && !seenMedia[su]){ seenMedia[su] = 1; found.push({url:su, poster:v.poster || ""}); }
+      });
+    });
+    if (found.length) parent.postMessage({uv:"media", items:found}, "*");
+  }
+  setInterval(scanMedia, 2000);
+  document.addEventListener("DOMContentLoaded", scanMedia);
 })();
 <\/script>`;
 
@@ -389,6 +433,17 @@ async function load(target, push=true, postFields=null){
   const t0 = performance.now();
   const secs = ()=>((performance.now()-t0)/1000).toFixed(1)+"秒";
   try{
+    const mediaCls = classifyMedia(target);
+    if (mode === "auto" && mediaCls && mediaCls.kind !== "embed"){
+      addMedia(target, {base:target});
+      $("mediaPanel").hidden = false;
+      renderMedia();
+      if (mediaCls.kind === "file" || mediaCls.kind === "audio"){
+        showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><body style="margin:0;background:#000;display:grid;place-items:center;min-height:100vh"><video controls autoplay style="max-width:100%;max-height:100vh" src="'+escapeHtml(target)+'"></video></body>', "allow-scripts");
+      }
+      setStatus("メディアURLを検出。下の一覧から保存できる（権利チェック必須）");
+      return;
+    }
     if (mode === "direct"){ setStatus("<b>直接iframe</b> で表示中（埋め込み禁止サイトは真っ白になる）"); showIframe(target); return; }
     if (mode === "translate"){ setStatus("<b>翻訳経由</b> で表示中"); showIframe(translateUrl(target)); return; }
     if (mode === "wayback"){ setStatus("<b>Wayback</b> の保存版を表示中"); showIframe("https://web.archive.org/web/2/" + target); return; }
@@ -410,6 +465,10 @@ async function load(target, push=true, postFields=null){
       {post:postFields, state:getState(host)});
     if (seq !== loadSeq) return;
     mergeSetCookies(host, got.setCookies);   // サーバが発行した認証Cookieを覚える
+    lastHtml = got.text; lastPageUrl = target;
+    lastTitle = (got.text.match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1] || "";
+    const foundMedia = findMediaInHtml(got.text, target);
+    if (foundMedia) $("findMedia").textContent = "動画を探す（"+mediaItems.length+"）";
     if (mode === "source"){
       showSrcdoc('<!DOCTYPE html><meta charset="utf-8"><pre style="white-space:pre-wrap;word-break:break-all;font-size:12px">'+escapeHtml(got.text)+"</pre>", "");
     }else if (/image\//.test(got.type)){
@@ -441,6 +500,439 @@ function saveRecent(u){
   $("recent").innerHTML = list.map(x=>'<option value="'+escapeHtml(x)+'">').join("");
 }
 
+/* ---------- 動画・音声の検出と保存 ----------
+   法の範囲内だけ: ページに公開された直接ファイル／暗号化なしHLS・DASHのみ。
+   DRM・暗号化（EXT-X-KEY / ContentProtection）・有料・ログイン必須の回避はしない。
+   YouTube等の埋め込みは保存せず公式へ誘導する。 */
+const MEDIA_RE = /\.(mp4|webm|mov|m4v|mkv|m3u8|mpd|mp3|m4a|ogg|oga|wav|flac)(\?|#|$)/i;
+let mediaItems = [];
+let mediaAbort = null;
+
+function classifyMedia(url){
+  const m = url.match(MEDIA_RE);
+  if (m){
+    const ext = m[1].toLowerCase();
+    if (ext === "m3u8") return {kind:"hls", ext};
+    if (ext === "mpd") return {kind:"dash", ext};
+    if (["mp3","m4a","ogg","oga","wav","flac"].includes(ext)) return {kind:"audio", ext};
+    return {kind:"file", ext};
+  }
+  if (/youtube(-nocookie)?\.com\/embed|player\.vimeo\.com|dailymotion\.com\/embed|nicovideo\.jp\/watch|player\.twitch\.tv/i.test(url))
+    return {kind:"embed", ext:""};
+  return null;
+}
+function mediaLabel(url){
+  try{
+    const u = new URL(url);
+    const name = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || u.hostname);
+    const q = url.match(/(2160|1440|1080|720|480|360|240)p?\b/);
+    return {name, host:u.hostname, quality:q ? q[1]+"p" : ""};
+  }catch(e){ return {name:url.slice(0,60), host:"", quality:""}; }
+}
+function addMedia(url, meta={}){
+  if (!url || url.startsWith("data:")) return false;
+  const abs = absolutize(url, meta.base || lastPageUrl || location.href);
+  const cls = classifyMedia(abs);
+  if (!cls && !meta.force) return false;
+  if (mediaItems.some(i=>i.url===abs)) return false;
+  const lab = mediaLabel(abs);
+  mediaItems.push(Object.assign({url:abs, kind:cls?cls.kind:"file", ext:cls?cls.ext:"", poster:"", note:""}, lab, meta, {url:abs}));
+  renderMedia();
+  return true;
+}
+function findMediaInHtml(html, base){
+  let found = 0;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const ogImg = doc.querySelector('meta[property="og:image"]')?.content || "";
+  doc.querySelectorAll("video[src],video source[src],audio[src],audio source[src]").forEach(el=>{
+    if (addMedia(el.getAttribute("src"), {base, poster:el.closest("video")?.getAttribute("poster") || ogImg})) found++;
+  });
+  doc.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"]').forEach(el=>{
+    if (addMedia(el.content, {base, poster:ogImg})) found++;
+  });
+  doc.querySelectorAll("a[href]").forEach(el=>{ if (addMedia(el.getAttribute("href"), {base})) found++; });
+  doc.querySelectorAll("iframe[src]").forEach(el=>{ if (addMedia(el.getAttribute("src"), {base, note:"埋め込み"})) found++; });
+  doc.querySelectorAll("[data-src],[data-url],[data-video],[data-file]").forEach(el=>{
+    for (const a of ["data-src","data-url","data-video","data-file"])
+      if (el.getAttribute(a) && addMedia(el.getAttribute(a), {base})) found++;
+  });
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach(el=>{
+    try{
+      const walk = o=>{
+        if (!o || typeof o !== "object") return;
+        for (const [k,v] of Object.entries(o)){
+          if ((k==="contentUrl"||k==="embedUrl") && typeof v==="string" && addMedia(v,{base,poster:ogImg})) found++;
+          else walk(v);
+        }
+      };
+      walk(JSON.parse(el.textContent));
+    }catch(e){}
+  });
+  const re = /https?:\\?\/\\?\/[^\s"'<>\\]+?\.(?:mp4|webm|mov|m4v|mkv|m3u8|mpd|mp3|m4a|ogg|wav)(?:\?[^\s"'<>\\]*)?/gi;
+  for (const m of html.matchAll(re)){
+    const u = m[0].replace(/\\\//g,"/").replace(/&amp;/g,"&");
+    if (addMedia(u, {base, poster:ogImg})) found++;
+  }
+  return found;
+}
+function fmtBytes(n){
+  if (!n && n!==0) return "";
+  const u=["B","KB","MB","GB"]; let i=0;
+  while (n>=1024 && i<3){ n/=1024; i++; }
+  return n.toFixed(n>=100?0:1)+u[i];
+}
+function renderMedia(){
+  const list = $("mediaList");
+  if (!mediaItems.length){
+    list.innerHTML = '<div style="color:var(--muted);font-size:13px">まだ見つかっていない。ページを開いてから「動画を探す」、またはURLを直接追加。</div>';
+    return;
+  }
+  list.innerHTML = mediaItems.map((it,i)=>{
+    const badge = {file:"動画",audio:"音声",hls:"HLS",dash:"DASH",embed:"埋め込み"}[it.kind] || it.kind;
+    const meta = [it.host, it.quality, it.note, it.size?fmtBytes(it.size):""].filter(Boolean).join(" / ");
+    const btns = it.kind==="embed"
+      ? '<button data-act="open" data-i="'+i+'">公式で開く</button>'
+      : '<button data-act="save" data-i="'+i+'">保存</button>' +
+        (it.kind==="hls" ? '<button data-act="variants" data-i="'+i+'">画質一覧</button>' : "") +
+        (it.kind==="file"||it.kind==="audio" ? '<button data-act="size" data-i="'+i+'">サイズ</button>' : "") +
+        '<button data-act="open" data-i="'+i+'">開く</button>';
+    return '<div class="mitem">' +
+      (it.poster ? '<img src="'+escapeHtml(absolutize(it.poster,lastPageUrl||location.href))+'" referrerpolicy="no-referrer" alt="">' : "") +
+      '<span class="badge">'+badge+'</span>' +
+      '<div class="minfo"><div class="mname" title="'+escapeHtml(it.url)+'">'+escapeHtml(it.name)+'</div>' +
+      '<div class="mmeta">'+escapeHtml(meta)+'</div></div>' + btns + '</div>';
+  }).join("");
+}
+function setMediaStatus(s){ $("mediaStatus").textContent = s; }
+function setMediaProgress(done, total){
+  const p = $("mediaProg");
+  if (total){ p.hidden=false; p.max=total; p.value=done; }
+  else if (done){ p.hidden=false; p.removeAttribute("value"); }
+  else p.hidden=true;
+}
+function binaryRoutes(url){
+  const routes = [{name:"直接", make:u=>u}];
+  const custom = localStorage.getItem("uv_custom_proxy");
+  if (custom && custom.includes("{url}"))
+    routes.push({name:"自前プロキシ", custom:true, make:u=>custom.replace("{url}", encodeURIComponent(u))});
+  routes.push(
+    {name:"Corsfix", make:u=>"https://proxy.corsfix.com/?"+u},
+    {name:"Corsfix(AP)", make:u=>"https://proxy-ap.corsfix.com/?"+u},
+  );
+  return routes;
+}
+async function openBinary(url, signal, extraHeaders={}){
+  const errors = [];
+  for (const r of binaryRoutes(url)){
+    try{
+      const headers = Object.assign({}, extraHeaders);
+      if (r.custom){
+        const st = getState(new URL(url).hostname);
+        if (cookieString(st)) headers["x-uv-cookie"] = cookieString(st);
+      }
+      const res = await fetch(r.make(url), {signal, redirect:"follow", headers});
+      const type = res.headers.get("content-type") || "";
+      if (!res.ok && res.status !== 206) throw new Error("HTTP "+res.status);
+      if (/text\/html/i.test(type) && !/\.html?(\?|$)/i.test(url)) throw new Error("HTMLが返った（エラーページ）");
+      if (!res.body) throw new Error("本文なし");
+      return {res, route:r.name};
+    }catch(e){
+      if (e.name === "AbortError") throw e;
+      errors.push(r.name+": "+e.message);
+    }
+  }
+  throw new Error("取得できない（"+errors.join(" / ")+"）。自前プロキシ設定で通ることが多い");
+}
+async function fetchTextRoutes(url, signal, expectRe){
+  const routes = binaryRoutes(url);
+  routes.push({name:"AllOrigins", make:u=>"https://api.allorigins.win/raw?url="+encodeURIComponent(u)});
+  const errors = [];
+  for (const r of routes){
+    try{
+      const headers = {};
+      if (r.custom){
+        const st = getState(new URL(url).hostname);
+        if (cookieString(st)) headers["x-uv-cookie"] = cookieString(st);
+      }
+      const res = await fetch(r.make(url), {signal, redirect:"follow", headers});
+      const text = await res.text();
+      if (!res.ok) throw new Error("HTTP "+res.status);
+      if (expectRe && !expectRe.test(text)) throw new Error("形式が違う");
+      return text;
+    }catch(e){
+      if (e.name === "AbortError") throw e;
+      errors.push(r.name+": "+e.message);
+    }
+  }
+  throw new Error("取得できない（"+errors.join(" / ")+"）");
+}
+function safeFilename(name, fallbackExt){
+  let n = (name || "video").replace(/[\\/:*?"<>|]/g,"_").trim().slice(0,120);
+  if (!/\.[a-z0-9]{2,4}$/i.test(n) && fallbackExt) n += "." + fallbackExt;
+  return n || ("video." + (fallbackExt || "mp4"));
+}
+function saveBlob(blob, filename){
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 60000);
+}
+async function downloadFile(item, signal){
+  const filename = safeFilename(item.name, item.ext || "mp4");
+  let writable = null;
+  if (window.showSaveFilePicker){
+    try{
+      const handle = await window.showSaveFilePicker({suggestedName:filename});
+      writable = await handle.createWritable();
+    }catch(e){ if (e.name === "AbortError") return "中止した"; }
+  }
+  const {res, route} = await openBinary(item.url, signal);
+  const total = Number(res.headers.get("content-length")) || 0;
+  const reader = res.body.getReader();
+  const chunks = []; let done = 0;
+  for (;;){
+    const {done:fin, value} = await reader.read();
+    if (fin) break;
+    done += value.length;
+    if (writable) await writable.write(value); else chunks.push(value);
+    setMediaStatus(route+" 経由で保存中… "+fmtBytes(done)+(total?" / "+fmtBytes(total):""));
+    setMediaProgress(done, total);
+  }
+  if (writable) await writable.close();
+  else saveBlob(new Blob(chunks, {type:res.headers.get("content-type") || "video/mp4"}), filename);
+  return filename+" を保存した（"+fmtBytes(done)+"）";
+}
+/* ---- HLS（暗号化なしのみ） ---- */
+function parseAttrs(s){
+  const o = {};
+  for (const m of s.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi)) o[m[1].toUpperCase()] = m[2].replace(/^"|"$/g,"");
+  return o;
+}
+function parseHls(text, base){
+  const lines = text.split(/\r?\n/);
+  const variants = [], segments = [], audios = [];
+  let encrypted = false, live = true, initUrl = null, pendingVariant = null, pendingRange = null, nextOffset = 0;
+  for (let i=0;i<lines.length;i++){
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-STREAM-INF:")) pendingVariant = parseAttrs(line.slice(18));
+    else if (line.startsWith("#EXT-X-MEDIA:")){
+      const a = parseAttrs(line.slice(13));
+      if (a.TYPE === "AUDIO" && a.URI) audios.push({group:a["GROUP-ID"]||"", name:a.NAME||"", url:absolutize(a.URI, base)});
+    }
+    else if (line.startsWith("#EXT-X-KEY:")){
+      const a = parseAttrs(line.slice(11));
+      if (a.METHOD && a.METHOD !== "NONE") encrypted = true;
+    }
+    else if (line.startsWith("#EXT-X-MAP:")){
+      const a = parseAttrs(line.slice(11));
+      if (a.URI) initUrl = absolutize(a.URI, base);
+    }
+    else if (line.startsWith("#EXT-X-BYTERANGE:")){
+      const [len, off] = line.slice(17).split("@").map(Number);
+      pendingRange = {length:len, offset:(off===undefined||Number.isNaN(off)) ? nextOffset : off};
+      nextOffset = pendingRange.offset + len;
+    }
+    else if (line.startsWith("#EXT-X-ENDLIST")) live = false;
+    else if (!line.startsWith("#")){
+      const url = absolutize(line, base);
+      if (pendingVariant){
+        variants.push({url, bandwidth:Number(pendingVariant.BANDWIDTH)||0,
+          resolution:pendingVariant.RESOLUTION||"", audioGroup:pendingVariant.AUDIO||""});
+        pendingVariant = null;
+      }else{
+        segments.push({url, range:pendingRange});
+        pendingRange = null;
+      }
+    }
+  }
+  return {variants, segments, audios, encrypted, live, initUrl};
+}
+async function downloadSegments(segments, initUrl, signal, label){
+  const parts = new Array(segments.length + (initUrl?1:0));
+  let doneCount = 0, doneBytes = 0;
+  const jobs = [];
+  if (initUrl) jobs.push({idx:0, url:initUrl});
+  segments.forEach((s,i)=>jobs.push({idx:i+(initUrl?1:0), url:s.url, range:s.range}));
+  let cursor = 0;
+  async function worker(){
+    while (cursor < jobs.length){
+      const job = jobs[cursor++];
+      let lastErr;
+      for (let attempt=0; attempt<3; attempt++){
+        try{
+          const headers = job.range ? {Range:"bytes="+job.range.offset+"-"+(job.range.offset+job.range.length-1)} : {};
+          const {res} = await openBinary(job.url, signal, headers);
+          let buf = await res.arrayBuffer();
+          if (job.range && buf.byteLength > job.range.length)
+            buf = buf.slice(job.range.offset, job.range.offset + job.range.length);
+          parts[job.idx] = buf;
+          doneCount++; doneBytes += buf.byteLength;
+          setMediaStatus(label+" セグメント "+doneCount+" / "+jobs.length+"（"+fmtBytes(doneBytes)+"）");
+          setMediaProgress(doneCount, jobs.length);
+          lastErr = null; break;
+        }catch(e){ if (e.name==="AbortError") throw e; lastErr = e; }
+      }
+      if (lastErr) throw lastErr;
+    }
+  }
+  await Promise.all([worker(),worker(),worker(),worker()]);
+  return new Blob(parts);
+}
+async function downloadHlsPlaylist(url, signal, label){
+  const text = await fetchTextRoutes(url, signal, /#EXTM3U/);
+  const pl = parseHls(text, url);
+  if (pl.encrypted) throw new Error("暗号化HLS（EXT-X-KEY）なので保存しない");
+  if (pl.variants.length){
+    const best = [...pl.variants].sort((a,b)=>b.bandwidth-a.bandwidth)[0];
+    setMediaStatus("最高画質 "+(best.resolution||"")+" "+Math.round(best.bandwidth/1000)+"kbps を選択");
+    const main = await downloadHlsPlaylist(best.url, signal, label);
+    const audio = pl.audios.find(a=>a.group===best.audioGroup) || (best.audioGroup ? null : null);
+    if (audio){
+      const a = await downloadHlsPlaylist(audio.url, signal, label+" 音声");
+      saveBlob(a.blob, safeFilename(label+"_audio", a.ext));
+      setMediaStatus("音声は別ファイルで保存した（結合は別途必要）");
+    }
+    return main;
+  }
+  if (pl.live) throw new Error("ライブ配信（ENDLISTなし）は対象外");
+  if (!pl.segments.length) throw new Error("セグメントが無い");
+  if (pl.segments.length > 5000) throw new Error("セグメントが多すぎる（"+pl.segments.length+"）");
+  const blob = await downloadSegments(pl.segments, pl.initUrl, signal, label);
+  return {blob, ext: pl.initUrl ? "mp4" : "ts"};
+}
+async function expandHls(item){
+  setMediaStatus("画質一覧を取得中…");
+  const text = await fetchTextRoutes(item.url, null, /#EXTM3U/);
+  const pl = parseHls(text, item.url);
+  if (!pl.variants.length){ setMediaStatus("画質バリアントは無い（単一プレイリスト）"); return; }
+  let added = 0;
+  for (const v of [...pl.variants].sort((a,b)=>b.bandwidth-a.bandwidth)){
+    if (addMedia(v.url, {note:(v.resolution||"")+" "+Math.round(v.bandwidth/1000)+"kbps", poster:item.poster})) added++;
+  }
+  setMediaStatus("画質 "+pl.variants.length+" 種（新規 "+added+"）を一覧に追加した");
+}
+/* ---- DASH（DRMなしのみ） ---- */
+function isoDuration(s){
+  if (!s) return 0;
+  const m = s.match(/PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?/);
+  return m ? (+(m[1]||0))*3600 + (+(m[2]||0))*60 + (+(m[3]||0)) : 0;
+}
+function dashTemplate(tpl, rep, number, time){
+  return tpl.replace(/\$RepresentationID\$/g, rep.id)
+    .replace(/\$Bandwidth\$/g, rep.bandwidth)
+    .replace(/\$Number(?:%0(\d+)d)?\$/g, (m,w)=>w?String(number).padStart(+w,"0"):String(number))
+    .replace(/\$Time\$/g, String(time));
+}
+async function downloadDash(item, signal){
+  const text = await fetchTextRoutes(item.url, signal, /<MPD[\s>]/);
+  const doc = new DOMParser().parseFromString(text, "application/xml");
+  const mpd = doc.querySelector("MPD");
+  if (!mpd) throw new Error("MPDが読めない");
+  if (doc.querySelector("ContentProtection")) throw new Error("DRM（ContentProtection）付きなので保存しない");
+  if ((mpd.getAttribute("type")||"static") === "dynamic") throw new Error("ライブDASHは対象外");
+  const totalDur = isoDuration(mpd.getAttribute("mediaPresentationDuration"));
+  const mpdBase = absolutize(doc.querySelector(":scope > BaseURL")?.textContent?.trim() || "", item.url) || item.url;
+  const saved = [];
+  for (const kind of ["video","audio"]){
+    let best = null;
+    doc.querySelectorAll("AdaptationSet").forEach(as=>{
+      const mime = (as.getAttribute("mimeType")||"") + (as.getAttribute("contentType")||"");
+      if (!mime.includes(kind)) return;
+      as.querySelectorAll("Representation").forEach(rep=>{
+        const bw = Number(rep.getAttribute("bandwidth"))||0;
+        if (!best || bw > best.bw) best = {as, rep, bw};
+      });
+    });
+    if (!best) continue;
+    const {as, rep} = best;
+    const repInfo = {id:rep.getAttribute("id")||"", bandwidth:best.bw};
+    const asBase = absolutize(as.querySelector(":scope > BaseURL")?.textContent?.trim() || "", mpdBase);
+    const repBase = absolutize(rep.querySelector(":scope > BaseURL")?.textContent?.trim() || "", asBase);
+    const tpl = rep.querySelector("SegmentTemplate") || as.querySelector("SegmentTemplate");
+    const segList = rep.querySelector("SegmentList") || as.querySelector("SegmentList");
+    const segBase = rep.querySelector("SegmentBase") || as.querySelector("SegmentBase");
+    let initUrl = null; const segments = [];
+    if (tpl){
+      const timescale = Number(tpl.getAttribute("timescale"))||1;
+      const duration = Number(tpl.getAttribute("duration"))||0;
+      const start = Number(tpl.getAttribute("startNumber"))||1;
+      if (tpl.getAttribute("initialization"))
+        initUrl = absolutize(dashTemplate(tpl.getAttribute("initialization"), repInfo, start, 0), repBase);
+      const timeline = tpl.querySelectorAll("SegmentTimeline S");
+      if (timeline.length){
+        let t = 0, n = start;
+        timeline.forEach(s=>{
+          if (s.getAttribute("t")) t = Number(s.getAttribute("t"));
+          const d = Number(s.getAttribute("d")), r = Number(s.getAttribute("r"))||0;
+          for (let i=0;i<=r;i++){ segments.push({url:absolutize(dashTemplate(tpl.getAttribute("media"), repInfo, n, t), repBase)}); t+=d; n++; }
+        });
+      }else if (duration && totalDur){
+        const count = Math.ceil(totalDur * timescale / duration);
+        for (let i=0;i<count;i++)
+          segments.push({url:absolutize(dashTemplate(tpl.getAttribute("media"), repInfo, start+i, i*duration), repBase)});
+      }
+    }else if (segList){
+      const init = segList.querySelector("Initialization");
+      if (init?.getAttribute("sourceURL")) initUrl = absolutize(init.getAttribute("sourceURL"), repBase);
+      segList.querySelectorAll("SegmentURL").forEach(su=>{
+        if (su.getAttribute("media")) segments.push({url:absolutize(su.getAttribute("media"), repBase)});
+      });
+    }else if (segBase || repBase !== asBase){
+      segments.push({url:repBase});
+    }
+    if (!segments.length) continue;
+    if (segments.length > 5000) throw new Error("セグメントが多すぎる（"+segments.length+"）");
+    const blob = await downloadSegments(segments, initUrl, signal, kind);
+    const filename = safeFilename(item.name.replace(/\.mpd$/i,"") + (kind==="audio"?"_audio":""), kind==="audio"?"m4a":"mp4");
+    saveBlob(blob, filename);
+    saved.push(filename);
+  }
+  if (!saved.length) throw new Error("保存できるRepresentationが無い");
+  return saved.join(" と ")+" を保存した"+(saved.length>1?"（映像と音声は別ファイル、結合は別途必要）":"");
+}
+async function downloadMedia(item){
+  if (!$("rights").checked){
+    setMediaStatus("先に「保存する権利がある…」にチェックを入れて");
+    return;
+  }
+  if (item.kind === "embed"){ window.open(item.url, "_blank", "noopener"); return; }
+  mediaAbort = new AbortController();
+  $("mediaCancel").hidden = false;
+  try{
+    let msg;
+    if (item.kind === "hls"){
+      const {blob, ext} = await downloadHlsPlaylist(item.url, mediaAbort.signal, item.name);
+      const filename = safeFilename(item.name.replace(/\.m3u8$/i,""), ext);
+      saveBlob(blob, filename);
+      msg = filename+" を保存した（"+fmtBytes(blob.size)+"）";
+    }else if (item.kind === "dash"){
+      msg = await downloadDash(item, mediaAbort.signal);
+    }else{
+      msg = await downloadFile(item, mediaAbort.signal);
+    }
+    setMediaStatus(msg);
+  }catch(e){
+    setMediaStatus(e.name==="AbortError" ? "中止した" : "保存できなかった: "+e.message);
+  }finally{
+    $("mediaCancel").hidden = true;
+    setMediaProgress(0,0);
+    mediaAbort = null;
+  }
+}
+async function probeSize(item){
+  setMediaStatus("サイズ確認中…");
+  try{
+    const {res} = await openBinary(item.url, null, {Range:"bytes=0-0"});
+    const cr = res.headers.get("content-range");
+    item.size = cr ? Number(cr.split("/")[1]) : Number(res.headers.get("content-length")) || 0;
+    try{ await res.body.cancel(); }catch(e){}
+    renderMedia();
+    setMediaStatus(item.size ? "サイズ "+fmtBytes(item.size) : "サイズ不明");
+  }catch(e){ setMediaStatus("サイズ確認できなかった: "+e.message); }
+}
+
 /* ---------- イベント ---------- */
 $("go").onclick = ()=>load(urlInput.value);
 urlInput.addEventListener("keydown", e=>{ if (e.key === "Enter") load(urlInput.value); });
@@ -457,10 +949,46 @@ $("copyLink").onclick = async ()=>{
   catch(e){ prompt("このリンクをコピーして", share.href); }
 };
 document.querySelectorAll("[data-sample]").forEach(b=>b.onclick=()=>load(b.dataset.sample));
+$("findMedia").onclick = ()=>{
+  $("mediaPanel").hidden = false;
+  if (lastHtml){
+    const n = findMediaInHtml(lastHtml, lastPageUrl);
+    renderMedia();
+    setMediaStatus(mediaItems.length ? mediaItems.length+" 件（新規 "+n+"）" : "このページに動画ファイルは見つからなかった。再生ボタンを押してからもう一度探すか、スクリプト有効で開き直してみて");
+  }else{
+    renderMedia();
+    setMediaStatus("先に自動モードでページを開いてから探して");
+  }
+};
+$("mediaClose").onclick = ()=>{ $("mediaPanel").hidden = true; };
+$("mediaCancel").onclick = ()=>{ if (mediaAbort) mediaAbort.abort(); };
+$("mediaAdd").onclick = ()=>{
+  const u = normalize($("mediaUrl").value);
+  if (u && addMedia(u, {base:u, force:true})){ $("mediaUrl").value=""; setMediaStatus("追加した"); }
+  else setMediaStatus("追加できなかった（既にあるか、メディアURLじゃない）");
+};
+$("mediaUrl").addEventListener("keydown", e=>{ if (e.key==="Enter") $("mediaAdd").click(); });
+$("mediaList").addEventListener("click", e=>{
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const item = mediaItems[Number(btn.dataset.i)];
+  if (!item) return;
+  if (btn.dataset.act === "save") downloadMedia(item);
+  else if (btn.dataset.act === "variants") expandHls(item).catch(err=>setMediaStatus("画質一覧を取得できなかった: "+err.message));
+  else if (btn.dataset.act === "size") probeSize(item);
+  else if (btn.dataset.act === "open") window.open(item.url, "_blank", "noopener");
+});
 window.addEventListener("message", e=>{
   if (e.source !== view.contentWindow || !e.data) return;
   if (e.data.uv === "navigate" && typeof e.data.url === "string") load(e.data.url);
   else if (e.data.uv === "post" && typeof e.data.url === "string") load(e.data.url, true, e.data.fields || {});
+  else if (e.data.uv === "media" && Array.isArray(e.data.items)){
+    let added = 0;
+    for (const it of e.data.items){
+      if (typeof it.url === "string" && !it.url.startsWith("blob:") && addMedia(it.url, {base:current, poster:it.poster||""})) added++;
+    }
+    if (added) $("findMedia").textContent = "動画を探す（"+mediaItems.length+"）";
+  }
   else if (e.data.uv === "state" && typeof e.data.host === "string"){
     const state = getState(e.data.host);
     state.cookies = Object.assign({}, state.cookies, e.data.cookies || {});
